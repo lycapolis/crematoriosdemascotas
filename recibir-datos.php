@@ -64,6 +64,15 @@ if ($firmaOk) {
                 $st = $pdo->prepare("SELECT 1 FROM lead_entregas WHERE lead_id = ?");
                 $st->execute([$leadId]);
                 $agotado = !$st->fetchColumn();
+                try {
+                    if ($agotado) {
+                        notifRegistrarEntregaLead($pdo, $leadId, $cremId, 'omitida', 'cupo_agotado');
+                    } else {
+                        notifRegistrarEntregaLead($pdo, $leadId, $cremId, 'enviada', null);
+                    }
+                } catch (\Throwable $eLog) {
+                    error_log('[recibir-datos] log entrega: ' . $eLog->getMessage());
+                }
             }
             $cupo = notifCupoLeads($pdo, $cremId);
         }

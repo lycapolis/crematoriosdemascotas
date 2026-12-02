@@ -95,7 +95,12 @@ if (!function_exists('notifCanal_email_equipo')) {
             $st = $pdo->prepare("SELECT * FROM leads_b2c WHERE id = ? LIMIT 1");
             $st->execute([(int)($datos['lead_id'] ?? 0)]);
             $lead = $st->fetch(\PDO::FETCH_ASSOC);
-            if (!$lead) return ['omitir' => 'lead_no_existe'];
+            if (!$lead) {
+                $id = (int)($datos['lead_id'] ?? 0);
+                return $id > 0
+                    ? ['destinatario' => 'lead:' . $id, 'omitir' => 'lead_no_existe']
+                    : ['omitir' => 'lead_no_existe'];
+            }
             $p = notifEquipoDesdeLead($lead);
         } else {
             $payload = $datos['payload'] ?? null;

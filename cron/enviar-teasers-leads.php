@@ -94,13 +94,15 @@ echo "Candidatos: " . count($candidatos) . "\n\n";
 
 // ─── Recorrer y enviar ─────────────────────────────────────
 $resumen = [
-    'enviados'         => 0,
-    'sin_leads_area'   => 0,
-    'throttle'         => 0,
-    'sin_email'        => 0,
-    'opt_out'          => 0,
-    'envio_fallido'    => 0,
-    'otros'            => 0,
+    'enviados'              => 0,
+    'sin_leads_area'        => 0,
+    'throttle_frecuencia'   => 0,
+    'sin_email'             => 0,
+    'avisos_desactivados'   => 0,
+    'suprimido'             => 0,
+    'envio_fallido'         => 0,
+    'tier_no_objetivo'      => 0,
+    'otros'                 => 0,
 ];
 
 foreach ($candidatos as $crem) {
@@ -133,10 +135,12 @@ echo "\n════════════════════════
 echo "RESUMEN\n";
 echo "═══════════════════════════════════════\n";
 echo "  Enviados (o simulados): {$resumen['enviados']}\n";
-echo "  Sin leads en área:      {$resumen['sin_leads_area']}\n";
-echo "  Throttle (ya enviado):  {$resumen['throttle']}\n";
+echo "  Sin leads en el área:   {$resumen['sin_leads_area']}\n";
+echo "  Throttle (ya enviado):  {$resumen['throttle_frecuencia']}\n";
 echo "  Sin email destino:      {$resumen['sin_email']}\n";
-echo "  Opt-out:                {$resumen['opt_out']}\n";
+echo "  Avisos desactivados:    {$resumen['avisos_desactivados']}\n";
+echo "  Suprimido:              {$resumen['suprimido']}\n";
+echo "  Plan no objetivo:       {$resumen['tier_no_objetivo']}\n";
 echo "  Envío fallido:          {$resumen['envio_fallido']}\n";
 echo "  Otros:                  {$resumen['otros']}\n";
 

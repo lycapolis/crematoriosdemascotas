@@ -30,14 +30,14 @@ if (!function_exists('notifCanal_webhook')) {
         if (!$def) return ['omitir' => 'evento_desconocido'];
 
         $cfg = notifWebhookConfigEvento($pdo, $evento);
-        if (!$cfg['activo']) return ['omitir' => 'evento_desactivado'];
+        if (!$cfg['activo']) return notifWebhookOmitir($datos, 'evento_desactivado');
 
         $destinos = notifWebhookDestinos($pdo, $evento);
-        if (!$destinos) return ['omitir' => 'sin_destinos'];
+        if (!$destinos) return notifWebhookOmitir($datos, 'sin_destinos');
 
         $clave  = ($def['clave'])($datos);
         $cuerpo = notifWebhookCuerpo($pdo, $evento, $def, $clave, $datos, $cfg['extras']);
-        if ($cuerpo === null) return ['omitir' => 'sin_datos'];
+        if ($cuerpo === null) return notifWebhookOmitir($datos, 'sin_datos');
 
         $json = json_encode($cuerpo, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
 
@@ -49,6 +49,20 @@ if (!function_exists('notifCanal_webhook')) {
             ];
         }
         return ['multiples' => $multiples];
+    }
+
+    /**
+     * Omisión del webhook. En leads se deja fila (destinatario wh:0) para que el admin
+     * vea «sin destinos» u otra causa. El resto de eventos sigue sin rastro, para poder reintentarse.
+     *
+     * @return array{omitir:string, destinatario?:string}
+     */
+    function notifWebhookOmitir(array $datos, string $motivo): array
+    {
+        if (!empty($datos['lead_id'])) {
+            return ['destinatario' => 'wh:0', 'omitir' => $motivo];
+        }
+        return ['omitir' => $motivo];
     }
 
     /** Ajustes del evento: activo (por defecto sí) y variables extra activas (por defecto todas). */

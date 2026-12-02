@@ -24,6 +24,8 @@ if (!function_exists('notifCanal_email_negocio')) {
 
     function notifCanal_email_negocio(\PDO $pdo, string $evento, array $datos): array
     {
+        // Aviso de un lead al negocio (evento lead.negocio). Las reglas y el log viven en notificaciones.php.
+        if ($evento === 'lead.negocio') return notifPrepEmailNegocioLead($pdo, $datos);
         if ($evento === 'respuesta.aprobada') return notifCanal_email_negocio_respuesta($pdo, $datos);
 
         $st = $pdo->prepare("

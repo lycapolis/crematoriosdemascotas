@@ -26,20 +26,42 @@ if (!function_exists('notificarNegocioLead')) {
     /**
      * Procesa una notificación al negocio por un lead recién creado.
      * No bloqueante: cualquier error se loguea pero no rompe el flujo principal.
+     * El resultado (enviado, omitido o fallido) queda en notificaciones_log.
      *
-     * @return array{ok:bool, motivo?:string, transporte?:string}
-     *   motivo posibles: 'sin_crematorio', 'tier_no_elegible', 'opt_out',
-     *                    'sin_email', 'throttle', 'envio_fallido', 'ya_notificado'
+     * @return array{ok:bool, motivo?:string}
+     *   motivo posibles: 'sin_crematorio', 'tier_no_elegible', 'avisos_desactivados',
+     *                    'sin_email', 'suprimido', 'throttle', 'envio_fallido',
+     *                    'ya_notificado', 'lead_no_existe'
      */
     function notificarNegocioLead(\PDO $pdo, int $leadId): array
     {
-        // 1. Cargar el lead + datos del negocio en un solo query
+        $res = notificarEvento($pdo, 'lead.negocio', ['lead_id' => $leadId]);
+        $r   = $res['email_negocio'] ?? null;
+        if (!$r) {
+            return ['ok' => false, 'motivo' => 'sin_resultado'];
+        }
+        if (($r['estado'] ?? '') === 'enviada') {
+            return ['ok' => true];
+        }
+        $motivo = $r['motivo'] ?? null;
+        if (($r['estado'] ?? '') === 'fallida' && !$motivo) {
+            $motivo = 'envio_fallido';
+        }
+        return ['ok' => false, 'motivo' => $motivo ?: 'omitida'];
+    }
+
+    /**
+     * Lead + ficha, con los alias que usa resolverEmailDestinoNegocio().
+     * @return array<string, mixed>|null
+     */
+    function notifCargarLeadNegocio(\PDO $pdo, int $leadId): ?array
+    {
         $stmt = $pdo->prepare("
             SELECT
                 l.id, l.crematorio_id, l.channel_type, l.servicio, l.mascota_tamano,
                 l.nombre, l.email, l.country_code, l.phone_code, l.whatsapp_number,
                 l.ciudad_lead AS ciudad, l.mensaje, l.created_at,
-                l.negocio_notificado,
+                l.negocio_notificado, l.notas_admin,
                 c.nombre   AS crem_nombre,
                 c.slug     AS crem_slug,
                 c.tier     AS crem_tier,
@@ -54,66 +76,184 @@ if (!function_exists('notificarNegocioLead')) {
         ");
         $stmt->execute([$leadId]);
         $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        return $row ?: null;
+    }
 
-        if (!$row) {
-            return ['ok' => false, 'motivo' => 'lead_no_existe'];
+    /**
+     * Reglas del email al negocio, sin enviar nada.
+     * $automatico = true aplica el throttle (el cron y el formulario).
+     * El reenvío del admin pasa false: un clic explícito no espera 60 segundos.
+     *
+     * @return array{
+     *   ok:bool, motivo:?string, forzable:bool, destino:?string,
+     *   avisos:array<int,string>, datos_completos:bool, cupo:?array, tier:string
+     * }
+     */
+    function notifEvaluarEnvioNegocio(\PDO $pdo, array $row, ?string $emailForzado, bool $automatico): array
+    {
+        $vacio = [
+            'ok' => false, 'motivo' => 'lead_no_existe', 'forzable' => false, 'destino' => null,
+            'avisos' => [], 'datos_completos' => false, 'cupo' => null, 'tier' => '',
+        ];
+        if (empty($row['id'])) return $vacio;
+
+        $tier           = (string)($row['crem_tier'] ?? '');
+        $tiersReciben   = json_decode(defined('TIERS_RECIBEN_LEAD') ? TIERS_RECIBEN_LEAD : '[]', true) ?: [];
+        $tiersCompletos = json_decode(defined('TIERS_LEAD_COMPLETO') ? TIERS_LEAD_COMPLETO : '[]', true) ?: [];
+        $datosCompletos = in_array($tier, $tiersCompletos, true);
+        $cremId         = (int)($row['crematorio_id'] ?? 0);
+        $cupo           = ($datosCompletos || $cremId <= 0) ? null : notifCupoLeads($pdo, $cremId);
+        $base = [
+            'datos_completos' => $datosCompletos,
+            'cupo'            => $cupo,
+            'tier'            => $tier,
+            'avisos'          => [],
+            'destino'         => null,
+            'forzable'        => false,
+        ];
+
+        if ($cremId <= 0) {
+            return array_merge($base, ['ok' => false, 'motivo' => 'sin_crematorio']);
         }
 
-        if (!$row['crematorio_id']) {
-            return ['ok' => false, 'motivo' => 'sin_crematorio']; // lead genérico (burbuja sin ficha)
-        }
-
-        if ((int)$row['negocio_notificado'] === 1) {
-            return ['ok' => false, 'motivo' => 'ya_notificado'];
-        }
-
-        // 2. Gate por tier
-        $tiersReciben = json_decode(defined('TIERS_RECIBEN_LEAD') ? TIERS_RECIBEN_LEAD : '[]', true) ?: [];
-        $tier         = (string)($row['crem_tier'] ?? '');
+        $motivo   = null;
+        $forzable = false;
         if (!in_array($tier, $tiersReciben, true)) {
-            return ['ok' => false, 'motivo' => 'tier_no_elegible'];
+            $motivo   = 'tier_no_elegible';
+            $forzable = true;
+        } elseif ((int)($row['crem_opt_in'] ?? 1) !== 1) {
+            $motivo   = 'avisos_desactivados';
+            $forzable = true;
         }
 
-        // 3. Opt-in del negocio
-        if ((int)($row['crem_opt_in'] ?? 1) !== 1) {
-            return ['ok' => false, 'motivo' => 'opt_out'];
+        $destino = null;
+        $forzado = $emailForzado !== null ? trim($emailForzado) : '';
+        if ($forzado !== '') {
+            $forzado = mb_strtolower($forzado);
+            if (preg_match('/[\r\n]/', $forzado) || !filter_var($forzado, FILTER_VALIDATE_EMAIL)) {
+                return array_merge($base, ['ok' => false, 'motivo' => 'email_invalido', 'forzable' => false, 'destino' => null]);
+            }
+            $destino = $forzado;
+        } else {
+            $destino = resolverEmailDestinoNegocio($row);
+            if ($destino) $destino = mb_strtolower(trim($destino));
+        }
+        $base['destino'] = $destino;
+
+        if ($motivo === null && !$destino) {
+            $motivo = 'sin_email';
+        }
+        if ($motivo === null && $destino && notifEstaSuprimido($pdo, $destino, 'leads')) {
+            $motivo = 'suprimido';
         }
 
-        // 4. Resolver email destino (fallback en cascada)
-        $emailDestino = resolverEmailDestinoNegocio($row);
-        if (!$emailDestino) {
-            return ['ok' => false, 'motivo' => 'sin_email'];
-        }
-
-        // 4b. Baja del email (total o de la categoría «leads»)
-        if (notifEstaSuprimido($pdo, $emailDestino, 'leads')) {
-            return ['ok' => false, 'motivo' => 'baja'];
-        }
-
-        // 5. Throttle anti-flood (consultar última notif al mismo negocio)
-        $throttleSeg = defined('LEAD_NOTIF_THROTTLE_SEG') ? (int)LEAD_NOTIF_THROTTLE_SEG : 60;
-        if ($throttleSeg > 0) {
-            $stmtThrottle = $pdo->prepare("
-                SELECT MAX(negocio_notificado_at) AS ultima
-                FROM leads_b2c
-                WHERE crematorio_id = ?
-                  AND negocio_notificado = 1
-                  AND id <> ?
-            ");
-            $stmtThrottle->execute([$row['crematorio_id'], $leadId]);
-            $ultima = $stmtThrottle->fetchColumn();
-            if ($ultima && (time() - strtotime($ultima)) < $throttleSeg) {
-                return ['ok' => false, 'motivo' => 'throttle'];
+        $avisos = [];
+        if ($automatico && $motivo === null) {
+            $throttleSeg = defined('LEAD_NOTIF_THROTTLE_SEG') ? (int)LEAD_NOTIF_THROTTLE_SEG : 60;
+            if ($throttleSeg > 0) {
+                $st = $pdo->prepare("
+                    SELECT MAX(negocio_notificado_at) AS ultima
+                    FROM leads_b2c
+                    WHERE crematorio_id = ? AND negocio_notificado = 1 AND id <> ?
+                ");
+                $st->execute([$cremId, (int)$row['id']]);
+                $ultima = $st->fetchColumn();
+                if ($ultima && (time() - strtotime((string)$ultima)) < $throttleSeg) {
+                    $motivo   = 'throttle';
+                    $forzable = true;
+                }
+            }
+        } elseif (!$automatico) {
+            $throttleSeg = defined('LEAD_NOTIF_THROTTLE_SEG') ? (int)LEAD_NOTIF_THROTTLE_SEG : 60;
+            if ($throttleSeg > 0 && $cremId > 0) {
+                $st = $pdo->prepare("
+                    SELECT MAX(negocio_notificado_at) AS ultima
+                    FROM leads_b2c
+                    WHERE crematorio_id = ? AND negocio_notificado = 1 AND id <> ?
+                ");
+                $st->execute([$cremId, (int)$row['id']]);
+                $ultima = $st->fetchColumn();
+                if ($ultima && (time() - strtotime((string)$ultima)) < $throttleSeg) {
+                    $avisos[] = 'throttle';
+                }
             }
         }
 
-        // 6. Datos completos vs enmascarados según tier
-        $tiersCompletos = json_decode(defined('TIERS_LEAD_COMPLETO') ? TIERS_LEAD_COMPLETO : '[]', true) ?: [];
-        $datosCompletos = in_array($tier, $tiersCompletos, true);
-        $cupo = $datosCompletos ? null : notifCupoLeads($pdo, (int)$row['crematorio_id']);
+        return array_merge($base, [
+            'ok'       => $motivo === null,
+            'motivo'   => $motivo,
+            'forzable' => $forzable,
+            'avisos'   => $avisos,
+            'destino'  => $destino,
+        ]);
+    }
 
-        // 7. Render plantilla
-        $tpl = renderEmailLeadNuevo(
+    /** Destinatario de la fila de log cuando no hay un email válido (no rompe la clave única). */
+    function notifDestinoLogNegocio(?string $email, int $cremId, int $leadId): string
+    {
+        if ($email && filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            return mb_substr(mb_strtolower(trim($email)), 0, 190);
+        }
+        if ($cremId > 0) return 'crem:' . $cremId;
+        return 'lead:' . max(0, $leadId);
+    }
+
+    /**
+     * Si el lead ya está avisado, un fallo SMTP pendiente no debe seguir reintentándose.
+     */
+    function notifCerrarFallidasNegocio(\PDO $pdo, int $leadId): void
+    {
+        if ($leadId <= 0) return;
+        $sql = "UPDATE notificaciones_log
+                SET estado = 'omitida', motivo = 'ya_notificado'
+                WHERE evento = 'lead.negocio' AND canal = 'email_negocio' AND estado = 'fallida'
+                  AND (clave = ? OR lead_id = ?)";
+        try {
+            $pdo->prepare($sql)->execute(['lead.negocio:' . $leadId, $leadId]);
+        } catch (\Throwable $e) {
+            try {
+                $pdo->prepare("UPDATE notificaciones_log
+                               SET estado = 'omitida', motivo = 'ya_notificado'
+                               WHERE evento = 'lead.negocio' AND canal = 'email_negocio' AND estado = 'fallida'
+                                 AND clave = ?")
+                    ->execute(['lead.negocio:' . $leadId]);
+            } catch (\Throwable $e2) {
+                error_log('[notif] cerrar fallidas negocio: ' . $e2->getMessage());
+            }
+        }
+    }
+
+    /**
+     * Preparación del canal email_negocio para el evento lead.negocio.
+     * Cada puerta (sin email, plan, avisos, baja, throttle) devuelve destinatario + omitir
+     * para que el despachador escriba la fila. ya_notificado no crea fila nueva:
+     * no debe tapar el envío que ya consta.
+     *
+     * @return array<string, mixed>
+     */
+    function notifPrepEmailNegocioLead(\PDO $pdo, array $datos): array
+    {
+        $leadId = (int)($datos['lead_id'] ?? 0);
+        $row = $leadId > 0 ? notifCargarLeadNegocio($pdo, $leadId) : null;
+        if (!$row) {
+            return $leadId > 0
+                ? ['destinatario' => 'lead:' . $leadId, 'omitir' => 'lead_no_existe']
+                : ['omitir' => 'lead_no_existe'];
+        }
+
+        if ((int)$row['negocio_notificado'] === 1) {
+            notifCerrarFallidasNegocio($pdo, $leadId);
+            return ['omitir' => 'ya_notificado'];
+        }
+
+        $ev   = notifEvaluarEnvioNegocio($pdo, $row, null, true);
+        $dest = notifDestinoLogNegocio($ev['destino'], (int)$row['crematorio_id'], $leadId);
+        if (!$ev['ok']) {
+            return ['destinatario' => $dest, 'omitir' => $ev['motivo'] ?: 'omitida'];
+        }
+
+        $tier = (string)$ev['tier'];
+        $tpl  = renderEmailLeadNuevo(
             [
                 'id'              => $row['id'],
                 'nombre'          => $row['nombre'],
@@ -134,44 +274,44 @@ if (!function_exists('notificarNegocioLead')) {
                 'slug'   => $row['crem_slug'],
                 'tier'   => $tier,
             ],
-            $datosCompletos,
-            $cupo,
-            $emailDestino
+            $ev['datos_completos'],
+            $ev['cupo'],
+            (string)$ev['destino']
         );
+        $replyTo = $ev['datos_completos'] ? (string)$row['email'] : 'info@crematoriosdemascotas.com';
+        $email   = (string)$ev['destino'];
+        $nombre  = (string)$row['crem_nombre'];
 
-        // 8. Reply-To: al email del lead si el negocio ve los datos completos; si no, a info@ (los datos los guarda el portal)
-        $replyTo = $datosCompletos ? (string)$row['email'] : 'info@crematoriosdemascotas.com';
-
-        // 9. Enviar
-        $envio = enviarMailHtml(
-            $emailDestino,
-            $tpl['asunto'],
-            $tpl['html'],
-            $tpl['texto'],
-            $replyTo,
-            $row['crem_nombre'],
-            'html',
-            notifUrlPreferencias($emailDestino)
-        );
-
-        if (!$envio['ok']) {
-            error_log("[notif lead {$leadId}] envío fallido: " . ($envio['error'] ?? '?'));
-            return ['ok' => false, 'motivo' => 'envio_fallido', 'transporte' => $envio['transporte'] ?? '?'];
-        }
-
-        // 10. Marcar lead como notificado
-        $pdo->prepare("UPDATE leads_b2c SET negocio_notificado = 1, negocio_notificado_at = NOW() WHERE id = ?")
-            ->execute([$leadId]);
-
-        // 11. Aviso a los webhooks: el lead ha sido entregado al negocio (nunca rompe el flujo)
-        try {
-            require_once __DIR__ . '/notificaciones/despachador.php';
-            notificarEvento($pdo, 'lead.entregado', ['lead_id' => $leadId]);
-        } catch (\Throwable $e) {
-            error_log("[notif lead {$leadId}] evento lead.entregado: " . $e->getMessage());
-        }
-
-        return ['ok' => true, 'transporte' => $envio['transporte']];
+        return [
+            'destinatario'   => $email,
+            'email_baja'     => $email,
+            'categoria_baja' => 'leads',
+            'enviar'         => function () use ($pdo, $leadId, $email, $tpl, $replyTo, $nombre) {
+                $envio = enviarMailHtml(
+                    $email,
+                    $tpl['asunto'],
+                    $tpl['html'],
+                    $tpl['texto'],
+                    $replyTo,
+                    $nombre,
+                    'html',
+                    notifUrlPreferencias($email)
+                );
+                if (empty($envio['ok'])) return $envio;
+                try {
+                    $pdo->prepare("UPDATE leads_b2c SET negocio_notificado = 1, negocio_notificado_at = NOW() WHERE id = ? AND negocio_notificado = 0")
+                        ->execute([$leadId]);
+                } catch (\Throwable $e) {
+                    error_log("[notif lead {$leadId}] no se pudo marcar negocio_notificado: " . $e->getMessage());
+                }
+                try {
+                    notificarEvento($pdo, 'lead.entregado', ['lead_id' => $leadId]);
+                } catch (\Throwable $e) {
+                    error_log("[notif lead {$leadId}] evento lead.entregado: " . $e->getMessage());
+                }
+                return $envio;
+            },
+        ];
     }
 
     /**
@@ -218,11 +358,24 @@ if (!function_exists('notificarNegocioLead')) {
      * Envía el teaser ofuscado a UN negocio.
      * No bloqueante: cualquier error se loguea y se devuelve motivo.
      *
-     * @return array{ok:bool, motivo?:string, transporte?:string, stats?:array}
-     *   motivos: 'sin_negocio', 'tier_no_objetivo', 'opt_out', 'sin_email',
-     *            'throttle_frecuencia', 'sin_leads_area', 'envio_fallido', 'dry_run'
+     * @return array{ok:bool, motivo?:string, transporte?:string, stats?:array, error?:string}
+     *   motivos: 'sin_negocio', 'tier_no_objetivo', 'avisos_desactivados', 'sin_email',
+     *            'suprimido', 'throttle_frecuencia', 'sin_leads_area', 'envio_fallido', 'dry_run'
      */
     function enviarTeaserLeadsArea(\PDO $pdo, int $crematorioId, bool $dryRun = false, ?string $emailOverride = null): array
+    {
+        $paquete = ['email' => null, 'ultimo' => null];
+        $res = notifEnviarTeaserLeadsArea($pdo, $crematorioId, $dryRun, $emailOverride, $paquete);
+        if (!$dryRun && ($res['motivo'] ?? '') !== 'dry_run') {
+            notifRegistrarTeaser($pdo, $crematorioId, $res, $paquete['email'], $paquete['ultimo']);
+        }
+        return $res;
+    }
+
+    /**
+     * @param array{email:?string, ultimo:?string} $paquete  se rellena para el registro
+     */
+    function notifEnviarTeaserLeadsArea(\PDO $pdo, int $crematorioId, bool $dryRun, ?string $emailOverride, array &$paquete): array
     {
         // 1. Datos del negocio
         $stmt = $pdo->prepare("
@@ -238,6 +391,7 @@ if (!function_exists('notificarNegocioLead')) {
         $stmt->execute([$crematorioId]);
         $crem = $stmt->fetch(\PDO::FETCH_ASSOC);
         if (!$crem) return ['ok' => false, 'motivo' => 'sin_negocio'];
+        $paquete['ultimo'] = $crem['teaser_ultimo_envio'] ?? null;
 
         // 2. Gate por tier objetivo
         $tiersObjetivo = json_decode(defined('TEASER_TIERS_OBJETIVO') ? TEASER_TIERS_OBJETIVO : '[]', true) ?: [];
@@ -245,9 +399,9 @@ if (!function_exists('notificarNegocioLead')) {
             return ['ok' => false, 'motivo' => 'tier_no_objetivo'];
         }
 
-        // 3. Opt-in
+        // 3. Opt-in (avisos de leads desactivados en la ficha)
         if ((int)($crem['recibe_notif_leads'] ?? 1) !== 1) {
-            return ['ok' => false, 'motivo' => 'opt_out'];
+            return ['ok' => false, 'motivo' => 'avisos_desactivados'];
         }
 
         // 4. Throttle por frecuencia (no enviar dos teasers seguidos)
@@ -266,10 +420,11 @@ if (!function_exists('notificarNegocioLead')) {
             'crem_email_publico'  => $crem['email'],
         ]);
         if (!$emailDestino) return ['ok' => false, 'motivo' => 'sin_email'];
+        $paquete['email'] = $emailDestino;
 
         // 5b. Baja del email (total o de la categoría «informes»)
         if (notifEstaSuprimido($pdo, $emailDestino, 'informes')) {
-            return ['ok' => false, 'motivo' => 'baja'];
+            return ['ok' => false, 'motivo' => 'suprimido'];
         }
 
         // 6. Stats de leads en el área (ventana últimos N días)
@@ -300,7 +455,7 @@ if (!function_exists('notificarNegocioLead')) {
         $envio = enviarMailHtml($emailDestino, $tpl['asunto'], $tpl['html'], $tpl['texto'], null, $crem['nombre'], 'html', notifUrlPreferencias($emailDestino));
         if (!$envio['ok']) {
             error_log("[teaser crem {$crematorioId}] envío fallido: " . ($envio['error'] ?? '?'));
-            return ['ok' => false, 'motivo' => 'envio_fallido', 'transporte' => $envio['transporte'] ?? '?'];
+            return ['ok' => false, 'motivo' => 'envio_fallido', 'transporte' => $envio['transporte'] ?? '?', 'error' => $envio['error'] ?? null];
         }
 
         // 9. Marcar último envío
