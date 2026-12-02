@@ -114,11 +114,31 @@ if (!function_exists('notificarEvento')) {
             notifReactivar($pdo, $prep['email_baja']);
         }
 
-        // 1. Reservar la fila (idempotencia)
-        $ins = $pdo->prepare("INSERT IGNORE INTO notificaciones_log (evento, clave, canal, destinatario, estado, intentos)
-                              VALUES (?, ?, ?, ?, 'pendiente', 0)");
-        $ins->execute([$evento, $clave, $canal, $dest]);
-        $reservada = $ins->rowCount() === 1;
+        // 1. Reservar la fila (idempotencia). lead_id enlaza el aviso con el lead
+        // del admin; si la columna aún no existe (migración sin correr), se inserta como antes.
+        $leadIdLog = (isset($datos['lead_id']) && (int)$datos['lead_id'] > 0) ? (int)$datos['lead_id'] : null;
+        try {
+            $ins = $pdo->prepare("INSERT IGNORE INTO notificaciones_log (evento, clave, canal, destinatario, lead_id, estado, intentos)
+                                  VALUES (?, ?, ?, ?, ?, 'pendiente', 0)");
+            $ins->execute([$evento, $clave, $canal, $dest, $leadIdLog]);
+            $reservada = $ins->rowCount() === 1;
+        } catch (\Throwable $e) {
+            if (($e instanceof \PDOException) && (($e->errorInfo[0] ?? '') === '42S22')) {
+                $ins = $pdo->prepare("INSERT IGNORE INTO notificaciones_log (evento, clave, canal, destinatario, estado, intentos)
+                                      VALUES (?, ?, ?, ?, 'pendiente', 0)");
+                $ins->execute([$evento, $clave, $canal, $dest]);
+                $reservada = $ins->rowCount() === 1;
+                $leadIdLog = null;
+            } else {
+                throw $e;
+            }
+        }
+        if (!$reservada && $leadIdLog) {
+            try {
+                $pdo->prepare("UPDATE notificaciones_log SET lead_id = ? WHERE clave = ? AND canal = ? AND destinatario = ? AND lead_id IS NULL")
+                    ->execute([$leadIdLog, $clave, $canal, $dest]);
+            } catch (\Throwable $e) { /* sin columna lead_id */ }
+        }
 
         if (!$reservada) {
             // Ya existe: solo reintentamos si falló antes y quedan intentos
@@ -245,7 +265,8 @@ if (!function_exists('notificarEvento')) {
         switch ($evento) {
             case 'resena.aprobada':     return ['resena_id' => $id];
             case 'solicitud.aprobada':  return ['solicitud_id' => $id];
-            case 'lead.entregado':      return ['lead_id' => $id];
+            case 'lead.entregado':
+            case 'lead.negocio':        return ['lead_id' => $id];
             case 'llamada.solicitada':  return ['llamada_id' => $id];
             case 'ficha.actualizacion_recibida':
             case 'ficha.actualizacion_revisada': return ['actualizacion_id' => $id];
@@ -314,6 +335,144 @@ if (!function_exists('notificarEvento')) {
             $out['detalle'][] = "{$etq}: {$estado}" . (!empty($r['error']) ? ' — ' . $r['error'] : '');
         }
         return $out;
+    }
+
+    /**
+     * ¿Existe notificaciones_log.lead_id? (migración add_lead_id_notificaciones_log.sql).
+     * El admin filtra por ella; si falta, el listado sigue funcionando por la clave.
+     */
+    function notifTieneColumnaLeadId(\PDO $pdo): bool
+    {
+        static $ok = null;
+        if ($ok !== null) return $ok;
+        try {
+            $pdo->query("SELECT lead_id FROM notificaciones_log LIMIT 0");
+            $ok = true;
+        } catch (\Throwable $e) {
+            $ok = false;
+        }
+        return $ok;
+    }
+
+    /**
+     * Deja constancia de un resultado que no pasa por notificarEvento
+     * (reenvío del admin, teaser, entrega de datos, gestión manual, backfill).
+     * Idempotente: si ya hay fila con la misma clave + canal + destinatario, no la pisa.
+     *
+     * @param array{
+     *   evento:string, clave:string, canal:string, destinatario:string, estado:string,
+     *   motivo?:?string, error?:?string, lead_id?:?int, datos?:?array,
+     *   creado_en?:?string, enviado_en?:?string, intentos?:int
+     * } $f
+     * @return bool true si insertó una fila nueva
+     */
+    function notifRegistrarResultado(\PDO $pdo, array $f): bool
+    {
+        $estados = ['pendiente', 'enviada', 'fallida', 'omitida'];
+        $estado  = in_array($f['estado'] ?? '', $estados, true) ? $f['estado'] : 'fallida';
+        $evento  = mb_substr((string)$f['evento'], 0, 60);
+        $clave   = mb_substr((string)$f['clave'], 0, 120);
+        $canal   = mb_substr((string)$f['canal'], 0, 30);
+        $dest    = mb_substr(trim((string)$f['destinatario']), 0, 190);
+        if ($evento === '' || $clave === '' || $canal === '' || $dest === '') return false;
+
+        $motivo   = isset($f['motivo']) && $f['motivo'] !== '' ? mb_substr((string)$f['motivo'], 0, 60) : null;
+        $error    = isset($f['error']) && $f['error'] !== '' ? mb_substr((string)$f['error'], 0, 500) : null;
+        $leadId   = (isset($f['lead_id']) && (int)$f['lead_id'] > 0) ? (int)$f['lead_id'] : null;
+        $intentos = isset($f['intentos']) ? max(0, min(255, (int)$f['intentos'])) : 1;
+        $creado   = !empty($f['creado_en']) ? (string)$f['creado_en'] : date('Y-m-d H:i:s');
+        $enviado  = $estado === 'enviada'
+            ? (!empty($f['enviado_en']) ? (string)$f['enviado_en'] : $creado)
+            : null;
+        $datosJson = null;
+        if (!empty($f['datos']) && is_array($f['datos'])) {
+            $datosJson = json_encode($f['datos'], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        }
+
+        $variantes = [
+            ['lead' => true,  'datos' => true],
+            ['lead' => false, 'datos' => true],
+            ['lead' => true,  'datos' => false],
+            ['lead' => false, 'datos' => false],
+        ];
+        foreach ($variantes as $v) {
+            $cols = 'evento, clave, canal, destinatario, estado, motivo, error, intentos, created_at, enviado_en';
+            $vals = '?, ?, ?, ?, ?, ?, ?, ?, ?, ?';
+            $args = [$evento, $clave, $canal, $dest, $estado, $motivo, $error, $intentos, $creado, $enviado];
+            if ($v['lead'])  { $cols .= ', lead_id'; $vals .= ', ?'; $args[] = $leadId; }
+            if ($v['datos']) { $cols .= ', datos';   $vals .= ', ?'; $args[] = $datosJson; }
+            try {
+                $st = $pdo->prepare("INSERT IGNORE INTO notificaciones_log ({$cols}) VALUES ({$vals})");
+                $st->execute($args);
+                return $st->rowCount() === 1;
+            } catch (\PDOException $e) {
+                if (($e->errorInfo[0] ?? '') !== '42S22') {
+                    error_log('[notif] registrar ' . $clave . ': ' . $e->getMessage());
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Entrega «Quiero recibir sus datos» (o el rechazo por cupo). No gasta cupo:
+     * el cupo ya se decidió en recibir-datos.php. Solo deja el rastro.
+     */
+    function notifRegistrarEntregaLead(\PDO $pdo, int $leadId, int $crematorioId, string $estado, ?string $motivo): void
+    {
+        if ($leadId <= 0) return;
+        notifRegistrarResultado($pdo, [
+            'evento'       => 'lead.entrega',
+            'clave'        => 'lead.entrega:' . $leadId,
+            'canal'        => 'entrega',
+            'destinatario' => $crematorioId > 0 ? 'crem:' . $crematorioId : 'lead:' . $leadId,
+            'estado'       => $estado,
+            'motivo'       => $motivo,
+            'lead_id'      => $leadId,
+            'datos'        => ['origen' => 'recibir-datos'],
+            'intentos'     => $estado === 'enviada' ? 1 : 0,
+        ]);
+    }
+
+    /**
+     * Teaser ofuscado (cron). Una fila por resultado estable, no una por día de throttle,
+     * para no llenar el registro con la misma omisión cada madrugada.
+     */
+    function notifRegistrarTeaser(\PDO $pdo, int $crematorioId, array $res, ?string $email, ?string $ultimoEnvio): void
+    {
+        if ($crematorioId <= 0) return;
+        $motivo = isset($res['motivo']) ? (string)$res['motivo'] : null;
+        if (!empty($res['ok']) && $motivo !== 'dry_run') {
+            $estado = 'enviada';
+            $motivo = null;
+            $clave  = 'lead.teaser:' . $crematorioId . ':' . date('Ymd');
+        } elseif ($motivo === 'envio_fallido') {
+            $estado = 'fallida';
+            $clave  = 'lead.teaser:' . $crematorioId . ':fallo:' . date('Ymd');
+        } elseif ($motivo === 'throttle_frecuencia') {
+            $estado = 'omitida';
+            $marca  = ($ultimoEnvio && strtotime($ultimoEnvio)) ? date('Ymd', strtotime($ultimoEnvio)) : '0';
+            $clave  = 'lead.teaser:' . $crematorioId . ':throttle:' . $marca;
+        } else {
+            $estado = 'omitida';
+            $slug   = preg_replace('/[^a-z0-9_]/', '', (string)$motivo) ?: 'otro';
+            $clave  = 'lead.teaser:' . $crematorioId . ':omit:' . $slug;
+        }
+        $dest = ($email && filter_var($email, FILTER_VALIDATE_EMAIL))
+            ? mb_strtolower(trim($email))
+            : ('crem:' . $crematorioId);
+        notifRegistrarResultado($pdo, [
+            'evento'       => 'lead.teaser',
+            'clave'        => $clave,
+            'canal'        => 'email_teaser',
+            'destinatario' => $dest,
+            'estado'       => $estado,
+            'motivo'       => $motivo,
+            'error'        => $estado === 'fallida' ? ($res['error'] ?? null) : null,
+            'datos'        => ['origen' => 'cron', 'crematorio_id' => $crematorioId],
+            'intentos'     => 1,
+        ]);
     }
 
     // ─── Bajas ───────────────────────────────────────────────

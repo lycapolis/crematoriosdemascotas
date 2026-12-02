@@ -14,8 +14,8 @@
  * 4. Devuelve { ok:true, destino: 'URL FINAL' } así el JS redirige al usuario.
  *
  * Después de responder (webhook con la MISMA estructura del widget Lycapolis previo +
- * campos nuevos contextuales, backward compat): evento lead_b2c.recibido (webhooks + email al equipo) y, si hay
- * ficha, entrega del lead al negocio según su plan (ver includes/notificaciones.php).
+ * campos nuevos contextuales, backward compat): evento lead_b2c.recibido (webhooks + email al equipo),
+ * confirmación al visitante y aviso al negocio. Si no se envía, el motivo queda en notificaciones_log.
  *
  * Autor: Facundo M. Campos | Lycapolis LLC
  * ═══════════════════════════════════════════════════════════
@@ -263,9 +263,11 @@ try {
         'dia'           => date('Ymd'),
     ]);
 
-    // Entrega al negocio (solo si el lead viene de una ficha; el resto de reglas están dentro)
-    if ($crematorioId) {
-        notificarNegocioLead($pdo, $leadId);
+    // Entrega al negocio. También si el lead es genérico: no se envía email,
+    // pero el motivo (sin_crematorio, sin_email, plan, baja…) queda en el log.
+    $resNeg = notificarNegocioLead($pdo, (int)$leadId);
+    if (empty($resNeg['ok'])) {
+        error_log('[procesar-lead-b2c] aviso al negocio lead ' . (int)$leadId . ': ' . ($resNeg['motivo'] ?? 'sin_motivo'));
     }
 } catch (\Throwable $e) {
     error_log('[procesar-lead-b2c] avisos tras responder: ' . $e->getMessage());

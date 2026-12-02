@@ -77,8 +77,17 @@ if (!function_exists('notifCanal_email_usuario')) {
         $st->execute([(int)($datos['lead_id'] ?? 0)]);
         $l = $st->fetch(\PDO::FETCH_ASSOC);
 
-        if (!$l)                                             return ['omitir' => 'lead_no_existe'];
-        if (!filter_var($l['email'], FILTER_VALIDATE_EMAIL)) return ['omitir' => 'email_invalido'];
+        if (!$l) {
+            $id = (int)($datos['lead_id'] ?? 0);
+            return $id > 0
+                ? ['destinatario' => 'lead:' . $id, 'omitir' => 'lead_no_existe']
+                : ['omitir' => 'lead_no_existe'];
+        }
+        $emailRaw = trim((string)$l['email']);
+        if (!filter_var($emailRaw, FILTER_VALIDATE_EMAIL)) {
+            $dest = $emailRaw !== '' ? mb_substr($emailRaw, 0, 190) : ('lead:' . (int)$l['id']);
+            return ['destinatario' => $dest, 'omitir' => 'email_invalido'];
+        }
 
         $negocio = null;
         if (!empty($l['crematorio_id'])) {
@@ -88,6 +97,10 @@ if (!function_exists('notifCanal_email_usuario')) {
         }
 
         $email   = mb_strtolower(trim($l['email']));
+        // Baja total: se registra como «suprimido» (el despachador, si no, escribiría «baja» y solo si hay fila).
+        if (notifEstaSuprimido($pdo, $email)) {
+            return ['destinatario' => $email, 'omitir' => 'suprimido'];
+        }
         $usuario = ['nombre' => mb_substr(trim((string)$l['nombre']), 0, 60), 'email' => $email];
         $tpl     = renderEmailLeadConfirmacion($usuario, $negocio);
 

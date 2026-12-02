@@ -62,7 +62,7 @@ if (!function_exists('notifCatalogoEventos')) {
             'lead_b2c.recibido' => [
                 'titulo'             => 'Lead de la ficha o de la burbuja',
                 'canales'            => ['webhook', 'email_equipo'],
-                'clave'              => fn(array $d) => 'lead_b2c.recibido:' . (int)$d['lead_id'],
+                'clave'              => fn(array $d) => 'lead_b2c.recibido:' . (int)($d['lead_id'] ?? 0),
                 'reactiva_supresion' => false,
                 'webhook'            => ['modo' => 'heredado', 'lista' => true],
             ],
@@ -105,6 +105,17 @@ if (!function_exists('notifCatalogoEventos')) {
                 'titulo'             => 'Lead entregado al negocio',
                 'canales'            => ['webhook'],
                 'clave'              => fn(array $d) => 'lead.entregado:' . (int)$d['lead_id'],
+                'reactiva_supresion' => false,
+                'webhook'            => ['modo' => 'sobre'],
+            ],
+            // Email al negocio de un lead de ficha. Las reglas (plan, avisos, email, baja,
+            // throttle) están en notifPrepEmailNegocioLead(). Cada omisión queda en el log.
+            // El reenvío desde el admin usa otra clave y no dispara este evento otra vez.
+            // WhatsApp (fase 3) no es un canal de este evento: será lead.whatsapp.
+            'lead.negocio' => [
+                'titulo'             => 'Aviso al negocio de un lead',
+                'canales'            => ['email_negocio'],
+                'clave'              => fn(array $d) => 'lead.negocio:' . (int)($d['lead_id'] ?? 0),
                 'reactiva_supresion' => false,
                 'webhook'            => ['modo' => 'sobre'],
             ],

@@ -9,6 +9,7 @@
 
 require_once 'auth.php';
 require_once dirname(__DIR__) . '/includes/funciones.php';
+require_once dirname(__DIR__) . '/includes/notificaciones/canales-lead.php';
 
 requerirAutenticacion();
 requierePermiso('solicitudes');
@@ -21,6 +22,11 @@ $CANALES  = ['tel', 'wa', 'maps', 'web'];
 
 // ─── POST: actualizar estado + notas (PRG) ───────────────────────────────────
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (!validarTokenCSRF((string)($_POST['csrf_token'] ?? ''))) {
+        $volverId = (int)($_POST['lead_id'] ?? 0);
+        header('Location: leads-b2c.php?error=' . urlencode('La sesión ha caducado. Vuelve a intentarlo.') . ($volverId ? '&id=' . $volverId : ''));
+        exit;
+    }
     $lead_id     = (int) ($_POST['lead_id'] ?? 0);
     $nuevoEstado = in_array($_POST['estado'] ?? '', $ESTADOS, true) ? $_POST['estado'] : null;
     $notas       = trim($_POST['notas_admin'] ?? '');
@@ -50,15 +56,27 @@ if (!$estado_explicito) {
 }
 
 $filtro_canal = (isset($_GET['canal']) && in_array($_GET['canal'], $CANALES, true)) ? $_GET['canal'] : '';
+$filtro_aviso = (isset($_GET['aviso']) && in_array($_GET['aviso'], ['sin_avisar', 'fallos'], true)) ? $_GET['aviso'] : '';
+$tieneLeadId  = notifTieneColumnaLeadId($pdo);
 
 // ─── Query ──────────────────────────────────────────────────────────────────
 $conds  = [];
 $params = [];
 if ($filtro_estado !== 'todas') { $conds[] = 'l.estado = :estado';      $params[':estado'] = $filtro_estado; }
 if ($filtro_canal !== '')        { $conds[] = 'l.channel_type = :canal'; $params[':canal']  = $filtro_canal; }
+if ($filtro_aviso === 'sin_avisar') {
+    $conds[] = 'l.crematorio_id IS NOT NULL';
+    $conds[] = 'l.negocio_notificado = 0';
+    $conds[] = 'l.created_at >= :corte_aviso';
+    $params[':corte_aviso'] = notifCorteAvisoNegocio();
+} elseif ($filtro_aviso === 'fallos' && $tieneLeadId) {
+    $conds[] = "EXISTS (SELECT 1 FROM notificaciones_log n
+                        WHERE n.lead_id = l.id AND n.estado = 'fallida'
+                          AND n.evento IN ('lead_b2c.recibido','lead_b2c.confirmacion','lead.negocio','lead.entrega','lead.entregado'))";
+}
 $where = $conds ? 'WHERE ' . implode(' AND ', $conds) : '';
 
-$stmt = $pdo->prepare("SELECT l.*, c.nombre AS crematorio_nombre_actual, c.slug AS crematorio_slug
+$stmt = $pdo->prepare("SELECT l.*, c.nombre AS crematorio_nombre_actual, c.slug AS crematorio_slug, c.tier AS crem_tier
                        FROM leads_b2c l
                        LEFT JOIN crematorios c ON l.crematorio_id = c.id
                        $where
@@ -66,6 +84,60 @@ $stmt = $pdo->prepare("SELECT l.*, c.nombre AS crematorio_nombre_actual, c.slug 
                        LIMIT 200");
 $stmt->execute($params);
 $leads = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// ─── Avisos por lead (log + entregas) ───────────────────────────────────────
+$idDetalle = max(0, (int)($_GET['id'] ?? 0));
+$leadDetalle = null;
+if ($idDetalle > 0) {
+    $stDet = $pdo->prepare("SELECT l.*, c.nombre AS crematorio_nombre_actual, c.slug AS crematorio_slug, c.tier AS crem_tier,
+                                   c.email AS crem_email_publico, c.email_notif_leads AS crem_email_notif, c.emails_json AS crem_emails_json
+                            FROM leads_b2c l
+                            LEFT JOIN crematorios c ON l.crematorio_id = c.id
+                            WHERE l.id = ?");
+    $stDet->execute([$idDetalle]);
+    $leadDetalle = $stDet->fetch(PDO::FETCH_ASSOC) ?: null;
+}
+
+$paraLog = [];
+$vistosLog = [];
+foreach (array_merge($leads, $leadDetalle ? [$leadDetalle] : []) as $filaLead) {
+    $lid = (int)$filaLead['id'];
+    if (isset($vistosLog[$lid])) continue;
+    $vistosLog[$lid] = true;
+    $paraLog[] = $filaLead;
+}
+$filasPorLead = notifCargarFilasLeads($pdo, $paraLog);
+$entregasPorLead = [];
+if ($paraLog) {
+    $idsLog = array_map(fn($l) => (int)$l['id'], $paraLog);
+    $phLog = implode(',', array_fill(0, count($idsLog), '?'));
+    $stEnt = $pdo->prepare("SELECT lead_id, crematorio_id, created_at FROM lead_entregas WHERE lead_id IN ($phLog)");
+    $stEnt->execute($idsLog);
+    foreach ($stEnt->fetchAll(PDO::FETCH_ASSOC) as $en) {
+        $entregasPorLead[(int)$en['lead_id']] = $en;
+    }
+}
+$resumenLead = [];
+$filasLead = [];
+foreach ($paraLog as $filaLead) {
+    $lid = (int)$filaLead['id'];
+    $vis = notifFilasVisiblesLead($filaLead, $filasPorLead[$lid] ?? [], $entregasPorLead[$lid] ?? null);
+    $filasLead[$lid] = $vis;
+    $resumenLead[$lid] = notifResumenCanalesLead($filaLead, $vis);
+}
+if ($filtro_aviso === 'fallos' && !$tieneLeadId) {
+    $leads = array_values(array_filter($leads, fn($l) => !empty($resumenLead[(int)$l['id']]['con_fallos'])));
+}
+
+$stSin = $pdo->prepare("SELECT COUNT(*) FROM leads_b2c
+                        WHERE crematorio_id IS NOT NULL AND negocio_notificado = 0 AND created_at >= ?");
+$stSin->execute([notifCorteAvisoNegocio()]);
+$sinAvisarTotal = (int)$stSin->fetchColumn();
+
+$csrf = generarTokenCSRF();
+$qsAvisos = 'estado=' . urlencode($filtro_estado)
+    . ($filtro_canal !== '' ? '&canal=' . urlencode($filtro_canal) : '')
+    . ($filtro_aviso !== '' ? '&aviso=' . urlencode($filtro_aviso) : '');
 
 // ─── Contadores por estado ──────────────────────────────────────────────────
 $cont = $pdo->query("SELECT
@@ -152,6 +224,9 @@ include 'header.php';
             <p class="admin-page-subtitle admin-page-subtitle--big">
                 Consumidores finales capturados por el widget interno (modal + burbuja). Contactá, gestioná el estado y dejá notas.
             </p>
+            <p class="admin-page-subtitle" style="margin-top:.35rem;">
+                <a class="admin-link" href="?estado=<?php echo urlencode($filtro_estado); ?>&aviso=sin_avisar"><?php echo (int)$sinAvisarTotal; ?> leads sin aviso al negocio</a>
+            </p>
         </div>
         <div class="admin-page-header__actions">
             <a href="notif-leads-test.php" class="boton dos pequeno" title="Probar plantillas de email de notificación">
@@ -160,6 +235,16 @@ include 'header.php';
             </a>
         </div>
     </header>
+
+    <?php if (!empty($_GET['ok'])): ?>
+    <div class="panel" style="margin-bottom:var(--espacio-cuatro); border-left:3px solid var(--color-uno);"><?php echo htmlspecialchars($_GET['ok']); ?></div>
+    <?php endif; ?>
+    <?php if (!empty($_GET['error'])): ?>
+    <div class="panel" style="margin-bottom:var(--espacio-cuatro); border-left:3px solid var(--color-siete);"><?php echo htmlspecialchars($_GET['error']); ?></div>
+    <?php endif; ?>
+    <?php if ($filtro_aviso === 'fallos' && !$tieneLeadId): ?>
+    <div class="panel" style="margin-bottom:var(--espacio-cuatro);">Falta la migración <code>add_lead_id_notificaciones_log.sql</code>. El filtro de fallos solo mira los leads de esta página.</div>
+    <?php endif; ?>
 
     <!-- ═══ Dashboard de métricas (últimos 30 días) ═══ -->
     <section class="panel" style="margin-bottom:var(--espacio-cuatro);">
@@ -208,7 +293,8 @@ include 'header.php';
     <!-- ═══ Tabs por estado ═══ -->
     <nav class="admin-tabs">
         <?php
-        $qsExtra = $filtro_canal ? '&canal=' . urlencode($filtro_canal) : '';
+        $qsExtra = ($filtro_canal ? '&canal=' . urlencode($filtro_canal) : '')
+                 . ($filtro_aviso ? '&aviso=' . urlencode($filtro_aviso) : '');
         foreach ([
             'nuevo'      => 'Nuevos',
             'contactado' => 'Contactados',
@@ -227,13 +313,158 @@ include 'header.php';
     <!-- ═══ Filtro por canal ═══ -->
     <div style="display:flex; gap:.4rem; align-items:center; flex-wrap:wrap; margin-bottom:var(--espacio-cuatro); font-size:var(--admin-body-sm);">
         <span style="color:var(--admin-tinta-suave);">Filtrar por canal:</span>
-        <a href="?estado=<?php echo urlencode($filtro_estado); ?>" class="boton <?php echo $filtro_canal===''?'uno':'dos'; ?> pequeno">Todos</a>
+        <a href="?estado=<?php echo urlencode($filtro_estado); ?><?php echo $filtro_aviso ? '&aviso=' . urlencode($filtro_aviso) : ''; ?>" class="boton <?php echo $filtro_canal===''?'uno':'dos'; ?> pequeno">Todos</a>
         <?php foreach ($CANALES as $c): ?>
-        <a href="?estado=<?php echo urlencode($filtro_estado); ?>&canal=<?php echo $c; ?>" class="boton <?php echo $filtro_canal===$c?'uno':'dos'; ?> pequeno" style="display:inline-flex; gap:.3rem; align-items:center;">
+        <a href="?estado=<?php echo urlencode($filtro_estado); ?>&canal=<?php echo $c; ?><?php echo $filtro_aviso ? '&aviso=' . urlencode($filtro_aviso) : ''; ?>" class="boton <?php echo $filtro_canal===$c?'uno':'dos'; ?> pequeno" style="display:inline-flex; gap:.3rem; align-items:center;">
             <i data-lucide="<?php echo canalIcon($c); ?>" style="width:14px;height:14px;"></i> <?php echo canalLabel($c); ?>
         </a>
         <?php endforeach; ?>
+        <span style="color:var(--admin-tinta-suave); margin-left:.4rem;">Avisos:</span>
+        <a href="?estado=<?php echo urlencode($filtro_estado); ?><?php echo $filtro_canal ? '&canal=' . urlencode($filtro_canal) : ''; ?>" class="boton <?php echo $filtro_aviso===''?'uno':'dos'; ?> pequeno">Todos</a>
+        <a href="?estado=<?php echo urlencode($filtro_estado); ?><?php echo $filtro_canal ? '&canal=' . urlencode($filtro_canal) : ''; ?>&aviso=sin_avisar" class="boton <?php echo $filtro_aviso==='sin_avisar'?'uno':'dos'; ?> pequeno">Sin avisar al negocio</a>
+        <a href="?estado=<?php echo urlencode($filtro_estado); ?><?php echo $filtro_canal ? '&canal=' . urlencode($filtro_canal) : ''; ?>&aviso=fallos" class="boton <?php echo $filtro_aviso==='fallos'?'uno':'dos'; ?> pequeno">Con fallos</a>
     </div>
+
+    <?php if ($leadDetalle):
+        $detId = (int)$leadDetalle['id'];
+        $detRes = $resumenLead[$detId] ?? null;
+        $detTimeline = notifTimelineLead($filasLead[$detId] ?? []);
+        $detTeasers = !empty($leadDetalle['crematorio_id']) ? notifCargarTeasersFicha($pdo, (int)$leadDetalle['crematorio_id']) : [];
+        $detEmailFicha = resolverEmailDestinoNegocio([
+            'crem_email_notif' => $leadDetalle['crem_email_notif'] ?? null,
+            'crem_emails_json' => $leadDetalle['crem_emails_json'] ?? null,
+            'crem_email_publico' => $leadDetalle['crem_email_publico'] ?? null,
+        ]);
+        $hDet = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
+    ?>
+    <section class="panel" id="detalle-lead" style="margin-bottom:var(--espacio-cuatro); border-left:3px solid var(--color-uno);">
+        <div style="display:flex; justify-content:space-between; gap:var(--espacio-tres); flex-wrap:wrap;">
+            <h2 class="panel__title" style="margin-bottom:var(--espacio-uno);">Avisos del lead #<?php echo $detId; ?> — <?php echo $hDet($leadDetalle['nombre']); ?></h2>
+            <a class="admin-link" href="?<?php echo $hDet($qsAvisos); ?>">Cerrar detalle</a>
+        </div>
+        <?php if (notifLeadAnterior($leadDetalle)): ?>
+        <p style="margin:.4rem 0 0; font-size:var(--admin-body-sm); color:var(--admin-tinta-suave);">Este lead es anterior al 15 de octubre de 2026, cuando el aviso al negocio empezó a quedar registrado. Donde no hay fila, se muestra «anterior al sistema», no un fallo.</p>
+        <?php endif; ?>
+
+        <?php if ($detRes): ?>
+        <div style="display:flex; gap:.35rem; flex-wrap:wrap; margin-top:var(--espacio-tres);">
+            <?php foreach ($detRes['canales'] as $c): ?>
+            <span class="<?php echo $hDet($c['clase']); ?>"><?php echo $hDet($c['etiqueta'] . ': ' . $c['texto']); ?></span>
+            <?php endforeach; ?>
+        </div>
+        <?php endif; ?>
+
+        <h3 style="margin:var(--espacio-cuatro) 0 var(--espacio-dos); font-size:var(--admin-body);">Línea de tiempo</h3>
+        <?php if (!$detTimeline): ?>
+            <p style="color:var(--admin-tinta-suave); font-size:var(--admin-body-sm);">No hay filas en el registro para este lead.</p>
+        <?php else: ?>
+        <div style="display:grid; gap:.6rem;">
+            <?php foreach ($detTimeline as $ev): ?>
+            <div style="display:grid; grid-template-columns:9.5rem 1fr; gap:.6rem; font-size:var(--admin-body-sm); border-top:1px solid var(--admin-linea); padding-top:.55rem;">
+                <div style="color:var(--admin-tinta-suave);"><?php echo $hDet($ev['cuando'] !== '' ? date('d/m/Y H:i', strtotime($ev['cuando'])) : ''); ?></div>
+                <div>
+                    <strong><?php echo $hDet($ev['etiqueta']); ?></strong>
+                    <span class="<?php echo $hDet($ev['clase']); ?>" style="margin-left:.35rem;"><?php echo $hDet($ev['estado_txt']); ?></span>
+                    <?php if ($ev['motivo_txt'] !== ''): ?><span> · <?php echo $hDet($ev['motivo_txt']); ?></span><?php endif; ?>
+                    <?php if ($ev['destinatario'] !== ''): ?>
+                        <div>Destino: <?php echo $hDet($ev['destinatario']); ?></div>
+                    <?php endif; ?>
+                    <?php if ($ev['error'] !== ''): ?>
+                        <div style="color:var(--color-siete);">Error: <?php echo $hDet($ev['error']); ?></div>
+                    <?php endif; ?>
+                    <?php if ($ev['admin'] !== '' || $ev['nota'] !== ''): ?>
+                        <div><?php echo $hDet(trim($ev['admin'] . ($ev['nota'] !== '' ? ' — ' . $ev['nota'] : ''))); ?></div>
+                    <?php endif; ?>
+                    <?php if ($ev['inferido']): ?><div style="color:var(--admin-tinta-suave);">Deducido del registro que ya había, sin reenviar.</div><?php endif; ?>
+                    <?php if ($ev['intentos'] > 1): ?><div style="color:var(--admin-tinta-suave);">Intentos: <?php echo (int)$ev['intentos']; ?></div><?php endif; ?>
+                </div>
+            </div>
+            <?php endforeach; ?>
+        </div>
+        <?php endif; ?>
+
+        <?php if ($detTeasers): ?>
+        <h3 style="margin:var(--espacio-cuatro) 0 var(--espacio-dos); font-size:var(--admin-body);">Teasers de la ficha</h3>
+        <p style="font-size:var(--admin-body-sm); color:var(--admin-tinta-suave); margin-top:0;">Avisos de área del cron. No son de este lead.</p>
+        <div style="display:grid; gap:.45rem;">
+            <?php foreach (notifTimelineLead($detTeasers, true) as $ev): ?>
+            <div style="font-size:var(--admin-body-sm);">
+                <span style="color:var(--admin-tinta-suave);"><?php echo $hDet($ev['cuando'] !== '' ? date('d/m/Y H:i', strtotime($ev['cuando'])) : ''); ?></span>
+                · <?php echo $hDet($ev['estado_txt']); ?>
+                <?php if ($ev['motivo_txt'] !== ''): ?> · <?php echo $hDet($ev['motivo_txt']); ?><?php endif; ?>
+                <?php if ($ev['destinatario'] !== ''): ?> · <?php echo $hDet($ev['destinatario']); ?><?php endif; ?>
+            </div>
+            <?php endforeach; ?>
+        </div>
+        <?php endif; ?>
+
+        <?php foreach (notifCanalesLead() as $canalPend): if (!empty($canalPend['implementado']) || empty($canalPend['nota'])) continue; ?>
+        <p style="margin-top:var(--espacio-tres); font-size:var(--admin-body-sm); color:var(--admin-tinta-suave);"><?php echo $hDet($canalPend['nota']); ?></p>
+        <?php endforeach; ?>
+
+        <h3 style="margin:var(--espacio-cuatro) 0 var(--espacio-dos); font-size:var(--admin-body);">Acciones</h3>
+        <p style="font-size:var(--admin-body-sm); color:var(--admin-tinta-suave); margin-top:0;">Ninguna se ejecuta al pulsar aquí: la siguiente pantalla pide confirmación.</p>
+
+        <form method="post" action="lead-b2c-accion.php" style="display:grid; gap:.6rem; margin-bottom:var(--espacio-cuatro); padding-bottom:var(--espacio-tres); border-bottom:1px solid var(--admin-linea);">
+            <input type="hidden" name="csrf_token" value="<?php echo $hDet($csrf); ?>">
+            <input type="hidden" name="lead_id" value="<?php echo $detId; ?>">
+            <input type="hidden" name="accion" value="reenviar_negocio">
+            <input type="hidden" name="volver_estado" value="<?php echo $hDet($filtro_estado); ?>">
+            <input type="hidden" name="volver_canal" value="<?php echo $hDet($filtro_canal); ?>">
+            <input type="hidden" name="volver_aviso" value="<?php echo $hDet($filtro_aviso); ?>">
+            <strong>Reenviar email al negocio</strong>
+            <p style="margin:0; font-size:var(--admin-body-sm); color:var(--admin-tinta-suave);">
+                <?php if ($detEmailFicha): ?>
+                    Email de la ficha: <?php echo $hDet($detEmailFicha); ?>. Déjalo vacío para usar ese.
+                <?php else: ?>
+                    Esta ficha no tiene email de avisos. Escribe uno para este envío.
+                <?php endif; ?>
+                <?php if (!empty($leadDetalle['crematorio_id'])): ?>
+                    <a class="admin-link" href="editar-ficha-negocio.php?id=<?php echo (int)$leadDetalle['crematorio_id']; ?>">Abrir la ficha</a>
+                <?php endif; ?>
+            </p>
+            <input type="email" name="email_alternativo" class="field__input" maxlength="190" placeholder="Otro email, solo para este envío" style="max-width:360px;">
+            <label style="font-size:var(--admin-body-sm);"><input type="checkbox" name="guardar_email" value="1"> Guardar también ese email como email de avisos de la ficha</label>
+            <label style="font-size:var(--admin-body-sm);"><input type="checkbox" name="forzar" value="1"> Enviar aunque el plan no reciba leads o los avisos estén desactivados</label>
+            <div><button type="submit" class="boton uno pequeno">Revisar envío al negocio</button></div>
+        </form>
+
+        <div style="display:flex; gap:.5rem; flex-wrap:wrap; margin-bottom:var(--espacio-tres);">
+            <form method="post" action="lead-b2c-accion.php">
+                <input type="hidden" name="csrf_token" value="<?php echo $hDet($csrf); ?>">
+                <input type="hidden" name="lead_id" value="<?php echo $detId; ?>">
+                <input type="hidden" name="accion" value="reenviar_equipo">
+                <input type="hidden" name="volver_estado" value="<?php echo $hDet($filtro_estado); ?>">
+                <input type="hidden" name="volver_canal" value="<?php echo $hDet($filtro_canal); ?>">
+                <input type="hidden" name="volver_aviso" value="<?php echo $hDet($filtro_aviso); ?>">
+                <button type="submit" class="boton dos pequeno">Revisar aviso al equipo</button>
+            </form>
+            <form method="post" action="lead-b2c-accion.php">
+                <input type="hidden" name="csrf_token" value="<?php echo $hDet($csrf); ?>">
+                <input type="hidden" name="lead_id" value="<?php echo $detId; ?>">
+                <input type="hidden" name="accion" value="reenviar_confirmacion">
+                <input type="hidden" name="volver_estado" value="<?php echo $hDet($filtro_estado); ?>">
+                <input type="hidden" name="volver_canal" value="<?php echo $hDet($filtro_canal); ?>">
+                <input type="hidden" name="volver_aviso" value="<?php echo $hDet($filtro_aviso); ?>">
+                <button type="submit" class="boton dos pequeno">Revisar confirmación al visitante</button>
+            </form>
+        </div>
+
+        <form method="post" action="lead-b2c-accion.php" style="display:grid; gap:.5rem; max-width:520px;">
+            <input type="hidden" name="csrf_token" value="<?php echo $hDet($csrf); ?>">
+            <input type="hidden" name="lead_id" value="<?php echo $detId; ?>">
+            <input type="hidden" name="accion" value="marcar_manual">
+            <input type="hidden" name="volver_estado" value="<?php echo $hDet($filtro_estado); ?>">
+            <input type="hidden" name="volver_canal" value="<?php echo $hDet($filtro_canal); ?>">
+            <input type="hidden" name="volver_aviso" value="<?php echo $hDet($filtro_aviso); ?>">
+            <label class="field__label" for="nota-manual-<?php echo $detId; ?>">Marcar como gestionado a mano</label>
+            <input id="nota-manual-<?php echo $detId; ?>" type="text" name="nota" class="field__input" maxlength="500" placeholder="Nota opcional (llamada, WhatsApp propio…)">
+            <div><button type="submit" class="boton dos pequeno">Revisar marcado manual</button></div>
+        </form>
+    </section>
+    <?php elseif ($idDetalle > 0): ?>
+    <div class="panel" style="margin-bottom:var(--espacio-cuatro);">No existe el lead #<?php echo $idDetalle; ?>.</div>
+    <?php endif; ?>
 
     <!-- ═══ Listado de leads ═══ -->
     <?php if (empty($leads)): ?>
@@ -273,6 +504,20 @@ include 'header.php';
                 </div>
                 <span class="admin-pill <?php echo leadPill($l['estado']); ?>"><?php echo $ESTADO_LABEL[$l['estado']] ?? $l['estado']; ?></span>
             </div>
+
+            <?php $resCard = $resumenLead[(int)$l['id']] ?? null; if ($resCard): ?>
+            <div style="display:flex; gap:.35rem; flex-wrap:wrap; align-items:center; margin-top:var(--espacio-dos);">
+                <?php foreach ($resCard['canales'] as $c): ?>
+                <span class="<?php echo htmlspecialchars($c['clase']); ?>" title="<?php echo htmlspecialchars($c['title']); ?>"><?php echo htmlspecialchars($c['etiqueta'] . ': ' . $c['texto']); ?></span>
+                <?php endforeach; ?>
+                <a class="admin-link" href="?<?php echo htmlspecialchars($qsAvisos); ?>&id=<?php echo (int)$l['id']; ?>#detalle-lead">Ver avisos</a>
+            </div>
+            <?php if (($resCard['canales']['email_negocio']['motivo'] ?? '') === 'sin_email' && !empty($l['crematorio_id'])): ?>
+            <div style="margin-top:.35rem; font-size:var(--admin-body-sm);">
+                <a class="admin-link" href="editar-ficha-negocio.php?id=<?php echo (int)$l['crematorio_id']; ?>">Completar el email de la ficha</a>
+            </div>
+            <?php endif; ?>
+            <?php endif; ?>
 
             <!-- Datos del lead -->
             <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:var(--espacio-tres); margin-top:var(--espacio-tres);">
@@ -330,6 +575,7 @@ include 'header.php';
 
             <!-- Form de actualización -->
             <form method="POST" style="margin-top:var(--espacio-cuatro); border-top:1px solid var(--admin-linea); padding-top:var(--espacio-tres); display:grid; gap:var(--espacio-tres);">
+                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($csrf); ?>">
                 <input type="hidden" name="lead_id" value="<?php echo (int)$l['id']; ?>">
                 <input type="hidden" name="volver_estado" value="<?php echo htmlspecialchars($filtro_estado); ?>">
                 <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:var(--espacio-tres); align-items:end;">
